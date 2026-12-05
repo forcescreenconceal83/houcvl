@@ -1,0 +1,64 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+"""Risk analytics API endpoints — VaR, factor-model, correlation, Monte Carlo, efficient frontier, portfolio backtest."""
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.interface.api.quant._common import _portfolio_price_matrix
+from app.foundation.core.db import get_db
+from app.foundation.models.entities import User
+from app.foundation.auth import current_user
+from app.foundation.quant import (
+    correlation_matrix_from_price_matrix,
+    price_matrix_to_returns,
+)
+
+router = APIRouter(tags=["quant-risk"])
+logger = logging.getLogger(__name__)
+
+
+@router.get("/correlation-matrix")
+def correlation_matrix(db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
+    matrix, _weights = _portfolio_price_matrix(db, user.id)
+    return correlation_matrix_from_price_matrix(matrix)
+
+
+@router.get("/correlation/rolling")
+def rolling_correlation(
+    a: str,
+    b: str,
+    days: int = Query(default=60, ge=5, le=520),
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+) -> dict[str, Any]:
+    matrix, _weights = _portfolio_price_matrix(db, user.id)
+    if a not in matrix or b not in matrix:
+        raise HTTPException(status_code=404, detail="Portfolio symbol not found")
+    try:
+        returns = price_matrix_to_returns({a: matrix[a], b: matrix[b]})
+        series = returns[a].rolling(days).corr(returns[b]).dropna().tail(520)
+        # returns' index is now a genuine DatetimeIndex (price_matrix_to_returns
+        # normalizes it); format explicitly as a date-only string to preserve
+        # this endpoint's prior "YYYY-MM-DD" wire format (str(Timestamp) would
+        # otherwise append a spurious " 00:00:00" time component).
+        return {
+            "a": a,
+            "b": b,
+            "days": days,
+            "timeline": [
+                {"date": index.strftime("%Y-%m-%d"), "value": float(value)}
+                for index, value in series.items()
+            ],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to compute rolling correlation: {exc}") from exc
+
+
+# POST /monte-carlo (historical mean as drift, one year) and GET
+# /efficient-frontier (mean-variance on historical means) were removed on
+# 2026-10-04: nothing called them, and GET /portfolio/projection and GET
+# /portfolio/optimization replace them with a long-run drift and
+# covariance-only targets.

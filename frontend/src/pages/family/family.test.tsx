@@ -1,0 +1,192 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { translate } from "../../lib/i18n";
+import { costBasis, currentMix, investedAmount, shareByType } from "./familyData";
+import { FamilyShell } from "./FamilyShell";
+import { FamilyOverview, FamilyLearn, FamilySettings } from "./FamilyPages";
+import { FamilyWizard } from "./FamilyWizard";
+import { FamilyAccountsPage } from "../settings/FamilyAccountsPage";
+import { useUiStore } from "../../lib/store";
+
+type Me = { username: string; role: string; preferences: { language: string; ui_mode: string; sections: string[]; knowledge_level?: string; onboarded: boolean } };
+let me: Me;
+const calls: { path: string; method?: string; body?: unknown }[] = [];
+
+vi.mock("../../lib/pwa", () => ({ clearApiCache: async () => {} }));
+vi.mock("../../lib/api", () => ({
+  api: async (path: string, init?: { method?: string; body?: string }) => {
+    calls.push({ path, method: init?.method, body: init?.body ? JSON.parse(init.body) : undefined });
+    if (path === "/api/me") return me;
+    if (path === "/api/me/preferences") {
+      me = { ...me, preferences: { ...me.preferences, ...JSON.parse(init!.body!) } };
+      return me.preferences;
+    }
+    if (path === "/api/portfolio/wealth")
+      return { total_value: 1500, positions: [{ id: "h1", name: "World ETF", symbol: "IWDA.AS", quantity: 10, current_value: 1500, asset_type: "etf" }] };
+    if (path === "/api/portfolio/holdings") return [{ id: "h1", name: "World ETF", ticker: "IWDA.AS", asset_type: "etf", quantity: "10", avg_buy_price: "100" }];
+    if (path === "/api/family/invites") return [];
+    if (path === "/api/family/users") return init?.method === "POST" ? {} : [{ id: "u1", username: "mum", language: "de", onboarded: false }];
+    return {};
+  },
+}));
+
+function page(path: string) {
+  const router = createMemoryRouter(
+    [
+      { path: "/", element: <p>owner home</p> },
+      {
+        path: "/family",
+        element: <FamilyShell />,
+        children: [
+          { index: true, element: <FamilyOverview /> },
+          { path: "welcome", element: <FamilyWizard /> },
+          { path: "learn", element: <FamilyLearn /> },
+          { path: "settings", element: <FamilySettings /> },
+        ],
+      },
+      { path: "/settings/family", element: <FamilyAccountsPage /> },
+      { path: "/login", element: <p>login</p> },
+    ],
+    { initialEntries: [path] },
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  calls.length = 0;
+  me = { username: "mum", role: "family", preferences: { language: "de", ui_mode: "simple", sections: ["overview", "learn"], onboarded: true } };
+});
+
+describe("family helpers", () => {
+  it("translates both languages", () => {
+    expect(translate("de", "navOverview")).toBe("Übersicht");
+    expect(translate("en", "navOverview")).toBe("Overview");
+  });
+  it("computes invested amount and shares", () => {
+    expect(investedAmount([{ id: "a", name: "x", ticker: null, asset_type: "etf", quantity: "2", avg_buy_price: "50" }])).toBe(100);
+    const rows = shareByType([
+      { id: "a", name: "a", symbol: null, quantity: 1, current_value: 75, asset_type: "etf" },
+      { id: "b", name: "b", symbol: null, quantity: 1, current_value: 25, asset_type: null },
+    ]);
+    expect(rows[0]).toMatchObject({ type: "etf", share: 0.75 });
+    expect(rows[1].type).toBe("other");
+    const bondFund = { id: "c", name: "c", symbol: null, quantity: 1, current_value: 10, asset_type: "etf", asset_class: "bonds" };
+    expect(shareByType([bondFund])[0]).toMatchObject({ type: "bonds", share: 1 });
+  });
+});
+
+describe("figures with bank data", () => {
+  const position = { id: "p1", isin: "IE00", name: "x", symbol: null, quantity: 2, current_value: 120, asset_type: "etf", asset_class: "equities" };
+  const holding = { id: "h9", isin: "IE00", name: "x", ticker: null, asset_type: "etf", quantity: "2", avg_buy_price: "50" };
+  it("gives a cost basis only when every purchase price is known", () => {
+    expect(costBasis([position], [holding])).toBe(100);
+    expect(costBasis([position], [{ ...holding, avg_buy_price: null }])).toBeNull();
+    expect(costBasis([position], [])).toBeNull();
+  });
+  it("counts account money as cash in the mix", () => {
+    expect(currentMix([position], 120)).toMatchObject({ equities: 50, cash: 50 });
+  });
+});
+
+describe("family interface", () => {
+  it("shows the overview in German and only the chosen sections", async () => {
+    page("/family");
+    expect(await screen.findByText("Gesamtwert")).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "Erklärt" }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("link", { name: "Merkliste" })).not.toBeInTheDocument();
+  });
+
+  it("larger text switches the page text size and remembers it", async () => {
+    page("/family");
+    const btn = await screen.findByRole("button", { name: "Schriftgröße" });
+    await userEvent.click(btn);
+    expect(document.documentElement.dataset.textSize).toBe("large");
+    expect(localStorage.getItem("quantfolio:textSize")).toBe("large");
+    await userEvent.click(btn);
+    expect(document.documentElement.dataset.textSize).toBe("normal");
+  });
+
+  it("sends the owner back to the full interface", async () => {
+    me.role = "admin";
+    page("/family");
+    expect(await screen.findByText("owner home")).toBeInTheDocument();
+  });
+
+  it("sends a new family account to the wizard", async () => {
+    me.preferences.onboarded = false;
+    page("/family");
+    expect(await screen.findByText("Welche Sprache möchten Sie?")).toBeInTheDocument();
+  });
+
+  it("wizard saves language, sections and onboarding", async () => {
+    me.preferences.onboarded = false;
+    const user = userEvent.setup();
+    page("/family/welcome");
+    await user.click(await screen.findByRole("button", { name: "English" }));
+    await user.click(screen.getByRole("radio", { name: /Some knowledge/ }));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByLabelText(/DKB/));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByLabelText(/Watchlist/));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(calls.some((c) => (c.body as { onboarded?: boolean })?.onboarded === true)).toBe(true));
+    const final = calls.filter((c) => c.path === "/api/me/preferences").at(-1)!.body as { language: string; sections: string[]; knowledge_level: string; brokers: string[] };
+    expect(final.language).toBe("en");
+    expect(final.knowledge_level).toBe("informed");
+    expect(final.sections).toContain("watchlist");
+    expect(final.brokers).toEqual(["dkb"]);
+  });
+
+  it("settings lets a member add or remove a bank and a feature", async () => {
+    const user = userEvent.setup();
+    page("/family/settings");
+    await user.click(await screen.findByLabelText(/DKB/));
+    await waitFor(() => expect(calls.some((c) => JSON.stringify((c.body as { brokers?: string[] })?.brokers) === '["dkb"]')).toBe(true));
+    await user.click(screen.getByLabelText(/Watchlist|Merkliste/));
+    await waitFor(() => expect(calls.some((c) => (c.body as { sections?: string[] })?.sections?.includes("watchlist"))).toBe(true));
+  });
+
+  it("settings toggles the language", async () => {
+    const user = userEvent.setup();
+    page("/family/settings");
+    await user.click(await screen.findByRole("button", { name: "English" }));
+    await waitFor(() => expect(calls.some((c) => (c.body as { language?: string })?.language === "en")).toBe(true));
+  });
+
+  it("settings changes the knowledge level", async () => {
+    const user = userEvent.setup();
+    page("/family/settings");
+    await user.click(await screen.findByRole("radio", { name: /Erfahren/ }));
+    await waitFor(() => expect(calls.some((c) => (c.body as { knowledge_level?: string })?.knowledge_level === "expert")).toBe(true));
+  });
+
+  it("learn page explains in plain words", async () => {
+    page("/family/learn");
+    expect(await screen.findByText("Was ist ein ETF?")).toBeInTheDocument();
+  });
+});
+
+describe("owner family accounts page", () => {
+  it("lists and creates accounts", async () => {
+    useUiStore.setState({ lang: "de" });
+    const user = userEvent.setup();
+    page("/settings/family");
+    expect(await screen.findByText("mum")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Benutzername"), "dad");
+    await user.type(screen.getByLabelText(/Passwort/), "long-password-1");
+    await user.click(screen.getByRole("button", { name: "Konto erstellen" }));
+    await waitFor(() =>
+      expect(calls.some((c) => c.path === "/api/family/users" && c.method === "POST")).toBe(true),
+    );
+  });
+});

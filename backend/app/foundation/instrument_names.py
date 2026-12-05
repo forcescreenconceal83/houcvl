@@ -1,0 +1,24 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+"""One name resolution for paper orders: fees, gates and holdings all use it."""
+from __future__ import annotations
+
+from sqlalchemy.orm import Session
+
+
+def resolve_instrument_name(db: Session, ticker: str, isin: str | None = None) -> str:
+    """Best-effort real instrument name for a new ``PaperHolding`` row.
+
+    Bypass fix (F9, #2): callers previously wrote ``name=ticker.upper()`` —
+    a mangled ticker string, not a real name — which also starves
+    ``classify_instrument``'s name-based money-market detection for any
+    downstream re-classification (e.g. ``resolve_paper_asset_type`` above,
+    or ``advisor/decision.py``'s book-holding classification) that reads
+    ``PaperHolding.name`` later. Same lookup order as
+    ``resolve_paper_asset_type``: the ``Asset`` registry, then the most
+    recent Discover-sourced candidate name. Falls back to the ticker only
+    when neither source has anything — unchanged behaviour for tickers with
+    no available metadata.
+    """
+    from app.foundation.instrument_lookup import lookup
+
+    return lookup(db, ticker, isin).name

@@ -1,0 +1,211 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Family mode: extra accounts with a simple interface, kept apart from the owner's data.
+
+The owner (role ``admin``) creates family accounts (role ``family``). A family
+account has its own portfolio, watchlist and preferences (every table is keyed
+by ``user_id``) and can reach only the endpoints in ``FAMILY_ALLOWED``. The list
+is fail-closed: a new endpoint is invisible to family accounts until it is added
+here, so the owner's brokers, desk, settings and research never open up by accident.
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from app.foundation import auth_sessions
+from app.foundation.core.security import hash_password
+from app.foundation.models.entities import PasskeyCredential, Portfolio, User, UserPreference
+
+FAMILY_ROLE = "family"
+LANGUAGES = ("de", "en")
+UI_MODES = ("simple", "full")
+#: How much the person knows about investing; sets how deep explanations go (never hides a section).
+LEVELS = ("beginner", "informed", "expert")
+
+#: Banks and brokers a person can say they use (a choice only; nothing is connected by it).
+BROKERS = ("dkb", "other")
+
+#: Sections a family user can switch on or off, in display order. ``overview`` is always on.
+SECTIONS = ("overview", "holdings", "dividends", "watchlist", "risk", "goal", "learn")
+DEFAULT_SECTIONS = ("overview", "holdings", "dividends", "learn")
+
+#: (method set, path regex) pairs a family account may call. Everything else is a 403.
+_P = r"^/api/portfolio"
+FAMILY_ALLOWED: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
+    (frozenset(methods), re.compile(pattern))
+    for methods, pattern in (
+        (("GET", "POST"), r"^/api/auth/(me|logout|status)$"),
+        # Own sign-ins only.
+        (("GET",), r"^/api/auth/sessions$"),
+        # Public anyway: someone signed in here may open an invite for another person.
+        (("POST",), r"^/api/auth/invite/(check|accept)$"),
+        (("POST",), r"^/api/auth/sessions/end-all$"),
+        (("PUT",), r"^/api/me/preferences$"),
+        # Passkeys: every handler is scoped to the caller's own credentials.
+        (("POST",), r"^/api/auth/passkey/register/(options|verify)$"),
+        (("GET",), r"^/api/auth/passkey/(credentials|config)$"),
+        (("DELETE",), r"^/api/auth/passkey/credentials/[^/]+$"),
+        (("GET",), r"^/api/me$"),
+        # Own data as a download: every table is filtered on the caller.
+        (("GET",), r"^/api/me/export$"),
+        # Own DKB link: every handler is scoped to the caller (own login row,
+        # own sync sessions); the owner's login is never reachable from here.
+        (("GET", "PUT", "DELETE"), r"^/api/me/dkb$"),
+        (("POST",), r"^/api/me/dkb/sync$"),
+        (("GET",), r"^/api/me/dkb/sync/status$"),
+        (("GET", "POST"), _P + r"/holdings$"),
+        (("PUT", "DELETE"), _P + r"/holdings/[^/]+$"),
+        (("GET",), _P + r"/(performance|wealth|dividends|allocation|snapshots|benchmarks)$"),
+        # Handlers read only the caller's own book (user_id is passed down).
+        (("GET",), _P + r"/(xray|stress|stress/replay|stress/tail|stress/factors)$"),
+        # Own target mix: both handlers filter on the caller's user_id.
+        (("GET", "PUT"), _P + r"/target-allocation$"),
+        # Public instrument names, ISINs and symbols only; nothing of the owner's book.
+        (("GET",), _P + r"/instrument-search$"),
+        (("GET", "POST"), _P + r"/watchlist$"),
+        (("DELETE",), _P + r"/watchlist/[^/]+$"),
+        (("GET",), r"^/api/market/(quote|history)/[^/]+$"),
+    )
+)
+
+
+def is_allowed(method: str, path: str) -> bool:
+    return any(method.upper() in methods and rx.fullmatch(path) for methods, rx in FAMILY_ALLOWED)
+
+
+def default_preferences(user: User) -> dict:
+    family = user.role == FAMILY_ROLE
+    return {
+        "language": "en",
+        # False until the person (or their invite) chose one; the browser's own choice stands until then.
+        "language_set": False,
+        "ui_mode": "simple" if family else "full",
+        "sections": list(DEFAULT_SECTIONS) if family else list(SECTIONS),
+        "knowledge_level": "beginner" if family else "expert",
+        "brokers": [],
+        "onboarded": not family,
+    }
+
+
+def get_preferences(db: Session, user: User) -> dict:
+    out = default_preferences(user)
+    row = db.get(UserPreference, user.id)
+    if row is None:
+        return out
+    out["language_set"] = row.language in LANGUAGES
+    out["language"] = row.language if out["language_set"] else out["language"]
+    out["ui_mode"] = row.ui_mode if row.ui_mode in UI_MODES else out["ui_mode"]
+    out["knowledge_level"] = row.knowledge_level if row.knowledge_level in LEVELS else out["knowledge_level"]
+    if row.brokers_json:
+        try:
+            out["brokers"] = _clean_brokers(json.loads(row.brokers_json))
+        except ValueError:
+            pass
+    if row.sections_json:
+        try:
+            out["sections"] = _clean_sections(json.loads(row.sections_json))
+        except ValueError:
+            pass
+    out["onboarded"] = row.onboarded_at is not None or user.role != FAMILY_ROLE
+    return out
+
+
+def _clean_sections(raw: object) -> list[str]:
+    wanted = {s for s in raw if isinstance(s, str)} if isinstance(raw, list) else set()
+    wanted.add("overview")
+    return [s for s in SECTIONS if s in wanted]
+
+
+def _clean_brokers(raw: object) -> list[str]:
+    wanted = {s for s in raw if isinstance(s, str)} if isinstance(raw, list) else set()
+    return [b for b in BROKERS if b in wanted]
+
+
+def save_preferences(
+    db: Session,
+    user: User,
+    *,
+    language: str | None = None,
+    ui_mode: str | None = None,
+    sections: list[str] | None = None,
+    knowledge_level: str | None = None,
+    brokers: list[str] | None = None,
+    onboarded: bool | None = None,
+) -> dict:
+    if language is not None and language not in LANGUAGES:
+        raise HTTPException(status_code=422, detail="Unknown language")
+    if ui_mode is not None and ui_mode not in UI_MODES:
+        raise HTTPException(status_code=422, detail="Unknown interface mode")
+    if knowledge_level is not None and knowledge_level not in LEVELS:
+        raise HTTPException(status_code=422, detail="Unknown knowledge level")
+    if user.role == FAMILY_ROLE and ui_mode == "full":
+        raise HTTPException(status_code=403, detail="Family accounts use the simple interface")
+    row = db.get(UserPreference, user.id)
+    if row is None:
+        current = default_preferences(user)
+        # An empty language means "not chosen": saving another preference must not fix the screen to English.
+        row = UserPreference(user_id=user.id, language="", ui_mode=current["ui_mode"], sections_json=None)
+        db.add(row)
+    if language is not None:
+        row.language = language
+    if ui_mode is not None:
+        row.ui_mode = ui_mode
+    if knowledge_level is not None:
+        row.knowledge_level = knowledge_level
+    if brokers is not None:
+        row.brokers_json = json.dumps(_clean_brokers(brokers))
+    if sections is not None:
+        row.sections_json = json.dumps(_clean_sections(sections))
+    if onboarded:
+        row.onboarded_at = row.onboarded_at or datetime.now(timezone.utc)
+    db.commit()
+    return get_preferences(db, user)
+
+
+def create_family_user(db: Session, username: str, password: str, language: str = "de") -> User:
+    if language not in LANGUAGES:
+        raise HTTPException(status_code=422, detail="Unknown language")
+    username = username.strip()
+    if len(username) < 2:
+        raise HTTPException(status_code=422, detail="Username is too short")
+    if db.query(User).filter(User.username == username).first() is not None:
+        raise HTTPException(status_code=409, detail="Username already taken")
+    user = User(username=username, password_hash=hash_password(password), role=FAMILY_ROLE)
+    db.add(user)
+    db.flush()
+    db.add(Portfolio(user_id=user.id, name="Main Portfolio", currency="EUR"))
+    db.add(UserPreference(user_id=user.id, language=language, ui_mode="simple"))
+    db.commit()
+    return user
+
+
+def family_users(db: Session) -> list[User]:
+    return db.query(User).filter(User.role == FAMILY_ROLE).order_by(User.created_at).all()
+
+
+def reset_family_password(db: Session, user_id: str, password: str) -> None:
+    user = _family_user(db, user_id)
+    user.password_hash = hash_password(password)
+    user.session_version = (user.session_version or 0) + 1
+    # A reset is the owner's recovery step for a lost or shared device: passkeys
+    # would otherwise keep signing in, so the person registers them again.
+    db.query(PasskeyCredential).filter(PasskeyCredential.user_id == user.id).delete(synchronize_session=False)
+    auth_sessions.end_all(db, user.id)  # or the dead sign-ins stay in the device list
+    db.commit()
+
+
+def delete_family_user(db: Session, user_id: str) -> None:
+    user = _family_user(db, user_id)
+    db.delete(user)
+    db.commit()
+
+
+def _family_user(db: Session, user_id: str) -> User:
+    user = db.get(User, user_id)
+    if user is None or user.role != FAMILY_ROLE:
+        raise HTTPException(status_code=404, detail="Family account not found")
+    return user

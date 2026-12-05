@@ -1,0 +1,64 @@
+"""ETF API endpoints."""
+
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.foundation.core.db import get_db
+from app.foundation.models.entities import User
+from app.foundation.auth import current_user
+from app.foundation.etf_lookup import get_etf_profile, tracking_stats
+from app.foundation.etf_overlap import portfolio_overlap
+
+router = APIRouter(prefix="/api/etf", tags=["etf"])
+
+
+@router.get("/{ticker}/profile")
+def get_etf_profile_endpoint(
+    ticker: str,
+    db: Session = Depends(get_db),
+    _user: User = Depends(current_user),
+) -> dict[str, Any]:
+    """Get enriched ETF profile (TER, size, domicile, holdings, sectors, regions)."""
+    profile = get_etf_profile(db, ticker)
+    if profile is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"ETF profile not found for ticker: {ticker}"
+        )
+    return profile
+
+
+@router.get("/tracking")
+def get_tracking_stats(
+    ticker: str = Query(..., description="ETF ticker"),
+    index: str = Query(..., description="Benchmark index ticker"),
+    years: int = Query(3, ge=1, le=10, description="Look-back years"),
+    db: Session = Depends(get_db),
+    _user: User = Depends(current_user),
+) -> dict[str, Any]:
+    """Calculate tracking error, beta, and R² for an ETF against an index."""
+    stats = tracking_stats(db, ticker, index, years=years)
+    if stats is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Tracking stats unavailable for {ticker} vs {index}"
+        )
+    return stats
+
+
+@router.get("/portfolio/overlap")
+def get_portfolio_overlap(
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+) -> dict[str, Any]:
+    """Overlap matrix for all ETF holdings in the user's portfolio."""
+    result = portfolio_overlap(db, user.id)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No portfolio found or insufficient ETF holdings"
+        )
+    return result
